@@ -2,12 +2,14 @@ import express from 'express'
 import cors from 'cors'
 import path from 'path'
 import { fileURLToPath } from 'url'
+import multer from 'multer'
+import { spawn } from 'child_process'
+import fs from 'fs/promises'
 import pool from './db.js'
 import {
   hashPassword, verifyPassword, signToken,
   authMiddleware, optionalAuthMiddleware, adminMiddleware, instanceMiddleware, instanceOwnerMiddleware
 } from './auth.js'
-import { getCookiesFromBrowser, doYandexLogin, isLoggedIn, refreshSessionIfNeeded } from './pkc-browser.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const app = express()
@@ -22,8 +24,8 @@ app.use(express.static(path.join(__dirname, '../public')))
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { username, password } = req.body
-    if (!username || !password) return res.status(400).json({ error: 'Username and password required' })
-    if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' })
+    if (!username || !password) return res.status(400).json({ error: 'Требуется имя пользователя и пароль' })
+    if (password.length < 6) return res.status(400).json({ error: 'Пароль должен состоять минимум из 6 символов' })
     const passwordHash = await hashPassword(password)
     const { rows } = await pool.query(
       'INSERT INTO users (username, password) VALUES ($1, $2) RETURNING id, username, is_admin',
@@ -32,7 +34,7 @@ app.post('/api/auth/register', async (req, res) => {
     const token = signToken({ id: rows[0].id, username: rows[0].username, is_admin: rows[0].is_admin })
     res.status(201).json({ user: rows[0], token })
   } catch (err) {
-    if (err.code === '23505') return res.status(409).json({ error: 'Username already taken' })
+    if (err.code === '23505') return res.status(409).json({ error: 'Имя пользователя уже занято' })
     res.status(500).json({ error: err.message })
   }
 })
@@ -40,11 +42,11 @@ app.post('/api/auth/register', async (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { username, password } = req.body
-    if (!username || !password) return res.status(400).json({ error: 'Username and password required' })
+    if (!username || !password) return res.status(400).json({ error: 'Требуется имя пользователя и пароль' })
     const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [username])
-    if (!rows.length) return res.status(401).json({ error: 'Invalid credentials' })
+    if (!rows.length) return res.status(401).json({ error: 'Неверные учетные данные' })
     const valid = await verifyPassword(password, rows[0].password)
-    if (!valid) return res.status(401).json({ error: 'Invalid credentials' })
+    if (!valid) return res.status(401).json({ error: 'Неверные учетные данные' })
     const user = rows[0]
     const token = signToken({ id: user.id, username: user.username, is_admin: user.is_admin })
     res.json({ user: { id: user.id, username: user.username, is_admin: user.is_admin }, token })
@@ -58,8 +60,24 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
     const { rows } = await pool.query(
       'SELECT id, username, is_admin FROM users WHERE id = $1', [req.user.id]
     )
-    if (!rows.length) return res.status(404).json({ error: 'User not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Пользователь не найден' })
     res.json(rows[0])
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Analytics Tracking
+app.post('/api/analytics/track', authMiddleware, async (req, res) => {
+  try {
+    const { action_type, entity_type, entity_id, instance_id } = req.body
+    if (!action_type) return res.status(400).json({ error: 'Action type required' })
+    
+    await pool.query(
+      'INSERT INTO user_actions_log (user_id, instance_id, action_type, entity_type, entity_id) VALUES ($1, $2, $3, $4, $5)',
+      [req.user.id, instance_id || null, action_type, entity_type || null, entity_id ? String(entity_id) : null]
+    )
+    res.json({ ok: true })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -70,7 +88,7 @@ app.get('/api/auth/me', authMiddleware, async (req, res) => {
 app.post('/api/instances', authMiddleware, async (req, res) => {
   try {
     const { name } = req.body
-    if (!name) return res.status(400).json({ error: 'Instance name required' })
+    if (!name) return res.status(400).json({ error: 'Требуется имя инстанса' })
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
@@ -114,7 +132,7 @@ app.get('/api/instances', authMiddleware, async (req, res) => {
 app.get('/api/instances/:instanceId', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
     const { rows } = await pool.query('SELECT * FROM instances WHERE id = $1', [req.instanceId])
-    if (!rows.length) return res.status(404).json({ error: 'Instance not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Инстанс не найден' })
     res.json({ ...rows[0], role: req.memberRole })
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -130,23 +148,107 @@ app.delete('/api/instances/:instanceId', authMiddleware, instanceMiddleware, ins
   }
 })
 
-// ==================== JOIN REQUEST ROUTES ====================
+app.put('/api/instances/:instanceId', authMiddleware, instanceMiddleware, instanceOwnerMiddleware, async (req, res) => {
+  try {
+    const { name } = req.body
+    if (!name || !String(name).trim()) return res.status(400).json({ error: 'Требуется имя инстанса' })
+    const { rows } = await pool.query('UPDATE instances SET name = $1 WHERE id = $2 RETURNING *', [String(name).trim(), req.instanceId])
+    if (!rows.length) return res.status(404).json({ error: 'Инстанс не найден' })
+    res.json(rows[0])
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+const upload = multer({ dest: '/app/uploaded/' })
+
+// ==================== RECEIPT ROUTES ====================
+
+app.post('/api/instances/:instanceId/upload-receipt', authMiddleware, instanceMiddleware, upload.single('receipt'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'No image uploaded' })
+  try {
+    const script = spawn('python3', ['/app/scripts/scan_receipt.py', '--url', req.file.path], {
+      env: {
+        ...process.env,
+        FINANCE_API_URL: 'http://127.0.0.1:3000',
+        FINANCE_JWT: req.headers.authorization.split(' ')[1],
+        FINANCE_INSTANCE_ID: req.instanceId
+      }
+    })
+    let stdout = '', stderr = ''
+    script.stdout.on('data', data => stdout += data)
+    script.stderr.on('data', data => stderr += data)
+    script.on('close', code => {
+      if (code !== 0) {
+        try {
+          const result = JSON.parse(stdout)
+          if (result.error) return res.status(500).json({ error: result.error, stderr, image_path: req.file.path, raw: stdout })
+        } catch (e) {}
+        return res.status(500).json({ error: 'Scan failed', stderr, raw: stdout, image_path: req.file.path })
+      }
+      try {
+        const result = JSON.parse(stdout)
+        res.json({ ...result, image_path: req.file.path })
+      } catch (e) {
+        res.status(500).json({ error: 'Failed to parse scan result', raw: stdout, image_path: req.file.path })
+      }
+    })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.post('/api/instances/:instanceId/report-scanner-issue', authMiddleware, instanceMiddleware, async (req, res) => {
+  const { description, image_path, logs } = req.body
+  try {
+    const filename = path.basename(image_path)
+    const newPath = path.join('/app/uploaded/emergency/', filename)
+    await fs.rename(image_path, newPath)
+    
+    // Send to Telegram if tokens are present
+    const botToken = process.env.TELEGRAM_BOT_TOKEN
+    const adminId = process.env.ADMIN_TG_ID
+    if (botToken && adminId) {
+      const form = new FormData()
+      form.append('chat_id', adminId)
+      const caption = `🚨 Ошибка сканирования чека\nПользователь: ${req.user.username}\n\nЛоги:\n${(logs || '').substring(0, 800)}`
+      form.append('caption', caption)
+      
+      const fileBuffer = await fs.readFile(newPath)
+      const blob = new Blob([fileBuffer], { type: 'image/jpeg' })
+      form.append('photo', blob, filename)
+      
+      const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendPhoto`, {
+        method: 'POST',
+        body: form
+      })
+      if (!tgRes.ok) {
+        console.error('Failed to send to Telegram:', await tgRes.text())
+      }
+    }
+    
+    console.error(`ERROR: Scanner Issue Reported. User: ${req.user.username}. Description: ${description}. Image: ${newPath}`)
+    res.json({ ok: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
 
 app.post('/api/instances/:instanceId/join', authMiddleware, async (req, res) => {
   try {
     const instanceId = parseInt(req.params.instanceId)
     const { rows: instCheck } = await pool.query('SELECT id FROM instances WHERE id = $1', [instanceId])
-    if (!instCheck.length) return res.status(404).json({ error: 'Instance not found' })
+    if (!instCheck.length) return res.status(404).json({ error: 'Инстанс не найден' })
     const { rows: memberCheck } = await pool.query(
       'SELECT 1 FROM instance_members WHERE instance_id = $1 AND user_id = $2',
       [instanceId, req.user.id]
     )
-    if (memberCheck.length) return res.status(409).json({ error: 'Already a member' })
+    if (memberCheck.length) return res.status(409).json({ error: 'Уже участник' })
     const { rows: reqCheck } = await pool.query(
       "SELECT 1 FROM join_requests WHERE instance_id = $1 AND user_id = $2 AND status = 'pending'",
       [instanceId, req.user.id]
     )
-    if (reqCheck.length) return res.status(409).json({ error: 'Request already pending' })
+    if (reqCheck.length) return res.status(409).json({ error: 'Запрос уже ожидает рассмотрения' })
     await pool.query(
       'INSERT INTO join_requests (instance_id, user_id) VALUES ($1, $2)',
       [instanceId, req.user.id]
@@ -185,7 +287,7 @@ app.post('/api/instances/:instanceId/requests/:requestId/approve', authMiddlewar
       )
       if (!rows.length) {
         await client.query('ROLLBACK')
-        return res.status(404).json({ error: 'Request not found or already resolved' })
+        return res.status(404).json({ error: 'Запрос не найден или уже обработан' })
       }
       await client.query(
         'INSERT INTO instance_members (instance_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
@@ -211,7 +313,7 @@ app.post('/api/instances/:instanceId/requests/:requestId/reject', authMiddleware
       "UPDATE join_requests SET status = 'rejected', resolved_at = NOW() WHERE id = $1 AND instance_id = $2 AND status = 'pending' RETURNING id",
       [requestId, req.instanceId]
     )
-    if (!rows.length) return res.status(404).json({ error: 'Request not found or already resolved' })
+    if (!rows.length) return res.status(404).json({ error: 'Запрос не найден или уже обработан' })
     res.json({ ok: true })
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -239,28 +341,105 @@ app.get('/api/instances/:instanceId/members', authMiddleware, instanceMiddleware
 app.delete('/api/instances/:instanceId/members/:userId', authMiddleware, instanceMiddleware, instanceOwnerMiddleware, async (req, res) => {
   try {
     const userId = parseInt(req.params.userId)
-    if (userId === req.user.id) return res.status(400).json({ error: 'Cannot remove yourself. Delete the instance instead.' })
+    if (userId === req.user.id) return res.status(400).json({ error: 'Нельзя удалить самого себя. Вместо этого удалите инстанс.' })
     const { rowCount } = await pool.query(
       "DELETE FROM instance_members WHERE instance_id = $1 AND user_id = $2 AND role != 'owner'",
       [req.instanceId, userId]
     )
-    if (!rowCount) return res.status(404).json({ error: 'Member not found or is owner' })
+    if (!rowCount) return res.status(404).json({ error: 'Участник не найден или является владельцем' })
     res.json({ ok: true })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
 })
 
-// ==================== TRANSACTION ROUTES (instance-scoped) ====================
+// ==================== ACCOUNTS ROUTES ====================
+
+app.get('/api/instances/:instanceId/accounts', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT a.id, a.name, a.currency, a.type, a.created_at,
+         COALESCE((SELECT SUM(CASE WHEN t.type='income' THEN t.amount ELSE -t.amount END) FROM transactions t WHERE t.account_id = a.id), 0) as balance
+       FROM accounts a
+       WHERE a.instance_id = $1
+       ORDER BY a.created_at ASC`,
+      [req.instanceId]
+    )
+    res.json(rows)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.post('/api/instances/:instanceId/accounts', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { name, currency, type } = req.body
+    if (!name || !name.trim()) return res.status(400).json({ error: 'Требуется название счета' })
+    const { rows } = await pool.query(
+      'INSERT INTO accounts (name, currency, type, instance_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [name.trim(), currency || 'RUB', type || 'card', req.instanceId]
+    )
+    res.status(201).json(rows[0])
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.put('/api/instances/:instanceId/accounts/:id', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { name, currency, type } = req.body
+    const { rows } = await pool.query(
+      'UPDATE accounts SET name = COALESCE($1, name), currency = COALESCE($2, currency), type = COALESCE($3, type) WHERE id = $4 AND instance_id = $5 RETURNING *',
+      [name ? name.trim() : null, currency, type, req.params.id, req.instanceId]
+    )
+    if (!rows.length) return res.status(404).json({ error: 'Счет не найден' })
+    res.json(rows[0])
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.delete('/api/instances/:instanceId/accounts/:id', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { rowCount } = await pool.query(
+      'DELETE FROM accounts WHERE id = $1 AND instance_id = $2',
+      [req.params.id, req.instanceId]
+    )
+    if (!rowCount) return res.status(404).json({ error: 'Счет не найден' })
+    res.json({ ok: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// ==================== TRANSACTIONS ROUTES ====================
+
+const SERVICE_CATEGORY_NAMES = new Set(['Цели', 'Свободные накопления', 'накопления', 'кредиты', 'без классификации', 'доход', ''])
+
+async function resolveCategoryId(db, instanceId, name, type) {
+  if (!name) return null
+  const r = await db.query('SELECT id FROM categories WHERE instance_id = $1 AND name = $2', [instanceId, name])
+  if (r.rows.length) return r.rows[0].id
+  const g = await db.query('SELECT id, type FROM categories WHERE instance_id IS NULL AND name = $1', [name])
+  const catType = type || g.rows[0]?.type || 'expense'
+  const ins = await db.query(
+    'INSERT INTO categories (name, type, instance_id, is_default) VALUES ($1, $2, $3, FALSE) RETURNING id',
+    [name, catType, instanceId]
+  )
+  return ins.rows[0].id
+}
+
+const CATEGORY_SELECT = 't.*, c.name AS category'
+const CATEGORY_JOIN = 'LEFT JOIN categories c ON c.id = t.category_id'
 
 app.get('/api/instances/:instanceId/transactions', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { category, exclude_category, type, exclude_type, is_planned, from, to, search, limit = 100, offset = 0 } = req.query
+    const { category_id, exclude_category_id, type, exclude_type, is_planned, from, to, search, limit = 100, offset = 0 } = req.query
     const conditions = ['t.instance_id = $1']
     const params = [req.instanceId]
     let i = 2
-    if (category) { conditions.push(`t.category = $${i++}`); params.push(category) }
-    if (exclude_category) { conditions.push(`t.category != $${i++}`); params.push(exclude_category) }
+    if (category_id) { conditions.push(`t.category_id = $${i++}`); params.push(category_id) }
+    if (exclude_category_id) { conditions.push(`t.category_id != $${i++}`); params.push(exclude_category_id) }
     if (type) { conditions.push(`t.type = $${i++}`); params.push(type) }
     if (exclude_type) { conditions.push(`t.type != $${i++}`); params.push(exclude_type) }
     if (from) { conditions.push(`t.date >= $${i++}`); params.push(from) }
@@ -271,7 +450,7 @@ app.get('/api/instances/:instanceId/transactions', authMiddleware, instanceMiddl
     const where = `WHERE ${conditions.join(' AND ')}`
     params.push(parseInt(limit), parseInt(offset))
     const { rows } = await pool.query(
-      `SELECT t.* FROM transactions t ${where} ORDER BY t.date DESC, t.id LIMIT $${i++} OFFSET $${i++}`,
+      `SELECT ${CATEGORY_SELECT} FROM transactions t ${CATEGORY_JOIN} ${where} ORDER BY t.date DESC, t.id LIMIT $${i++} OFFSET $${i++}`,
       params
     )
     const { rows: countRows } = await pool.query(
@@ -287,10 +466,10 @@ app.get('/api/instances/:instanceId/transactions', authMiddleware, instanceMiddl
 app.get('/api/instances/:instanceId/transactions/:id', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
     const { rows } = await pool.query(
-      'SELECT * FROM transactions WHERE id = $1 AND instance_id = $2',
+      `SELECT ${CATEGORY_SELECT} FROM transactions t ${CATEGORY_JOIN} WHERE t.id = $1 AND t.instance_id = $2`,
       [req.params.id, req.instanceId]
     )
-    if (!rows.length) return res.status(404).json({ error: 'Not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Не найдено' })
     res.json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -299,11 +478,29 @@ app.get('/api/instances/:instanceId/transactions/:id', authMiddleware, instanceM
 
 app.post('/api/instances/:instanceId/transactions', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { id, name, date, type, price, quantity, amount, category, comment, is_planned, planned_date, receipt_key } = req.body
+    const { id, name, date, type, price, quantity, amount, category, category_id, comment, is_planned, planned_date, receipt_key, savings_type, goal_id } = req.body
+    if (type === 'savings' && goal_id) {
+      const { rows: goalRows } = await pool.query(
+        'SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2',
+        [goal_id, req.instanceId]
+      )
+      if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
+      const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+      const { rows } = await pool.query(
+        `INSERT INTO transactions (id, name, date, type, price, quantity, amount, category_id, comment, instance_id, is_planned, planned_date, receipt_key, savings_type, goal_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'goal', $14) RETURNING *`,
+        [id || crypto.randomUUID(), name, date, type, price, quantity, amount, catId, comment || '', req.instanceId, is_planned || false, planned_date || null, receipt_key || null, goal_id]
+      )
+      return res.status(201).json(rows[0])
+    }
+    const finalSavingsType = type === 'savings' ? (savings_type === 'goal' ? 'goal' : 'free') : null
+    const finalGoalId = type === 'savings' ? (finalSavingsType === 'goal' ? goal_id : null) : null
+    const finalCategoryName = type === 'savings' ? (finalSavingsType === 'goal' ? 'Цели' : 'Свободные накопления') : (category || '')
+    const finalCategoryId = category_id || (finalCategoryName ? await resolveCategoryId(pool, req.instanceId, finalCategoryName, type || 'expense') : null)
     const { rows } = await pool.query(
-      `INSERT INTO transactions (id, name, date, type, price, quantity, amount, category, comment, instance_id, is_planned, planned_date, receipt_key)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
-      [id || crypto.randomUUID(), name, date, type || 'expense', price, quantity, amount, category, comment || '', req.instanceId, is_planned || false, planned_date || null, receipt_key || null]
+      `INSERT INTO transactions (id, name, date, type, price, quantity, amount, category_id, comment, instance_id, is_planned, planned_date, receipt_key, savings_type, goal_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
+      [id || crypto.randomUUID(), name, date, type || 'expense', price, quantity, amount, finalCategoryId, comment || '', req.instanceId, is_planned || false, planned_date || null, receipt_key || null, finalSavingsType, finalGoalId]
     )
     res.status(201).json(rows[0])
   } catch (err) {
@@ -318,7 +515,7 @@ app.post('/api/instances/:instanceId/transactions/:id/execute', authMiddleware, 
        WHERE id = $1 AND instance_id = $2 AND is_planned = TRUE RETURNING *`,
       [req.params.id, req.instanceId]
     )
-    if (!rows.length) return res.status(404).json({ error: 'Planned expense not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Запланированный расход не найден' })
     res.json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -327,13 +524,27 @@ app.post('/api/instances/:instanceId/transactions/:id/execute', authMiddleware, 
 
 app.put('/api/instances/:instanceId/transactions/:id', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { name, date, type, price, quantity, amount, category, comment, is_planned, planned_date } = req.body
+    const { name, date, type, price, quantity, amount, category, category_id, comment, is_planned, planned_date } = req.body
+    
+    const { rows: txRows } = await pool.query('SELECT receipt_key FROM transactions WHERE id = $1 AND instance_id = $2', [req.params.id, req.instanceId])
+    if (!txRows.length) return res.status(404).json({ error: 'Не найдено' })
+    const rKey = txRows[0].receipt_key
+
+    const finalCategoryId = category_id || (category ? await resolveCategoryId(pool, req.instanceId, category, type) : null)
     const { rows } = await pool.query(
-      `UPDATE transactions SET name=$1, date=$2, type=$3, price=$4, quantity=$5, amount=$6, category=$7, comment=$8, is_planned=$9, planned_date=$10
+      `UPDATE transactions SET name=$1, date=$2, type=$3, price=$4, quantity=$5, amount=$6, category_id=$7, comment=$8, is_planned=$9, planned_date=$10
        WHERE id=$11 AND instance_id=$12 RETURNING *`,
-      [name, date, type, price, quantity, amount, category, comment, is_planned || false, planned_date || null, req.params.id, req.instanceId]
+      [name, date, type, price, quantity, amount, finalCategoryId, comment, is_planned || false, planned_date || null, req.params.id, req.instanceId]
     )
-    if (!rows.length) return res.status(404).json({ error: 'Not found' })
+    
+    if (rKey && rKey.startsWith('spend-goal-')) {
+      await pool.query(
+        `UPDATE transactions SET date=$1, amount=$2 
+         WHERE receipt_key=$3 AND instance_id=$4 AND id != $5`,
+        [date, amount, rKey, req.instanceId, req.params.id]
+      )
+    }
+
     res.json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -342,11 +553,18 @@ app.put('/api/instances/:instanceId/transactions/:id', authMiddleware, instanceM
 
 app.delete('/api/instances/:instanceId/transactions/:id', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { rowCount } = await pool.query(
-      'DELETE FROM transactions WHERE id = $1 AND instance_id = $2',
-      [req.params.id, req.instanceId]
-    )
-    if (!rowCount) return res.status(404).json({ error: 'Not found' })
+    const { rows } = await pool.query('SELECT receipt_key FROM transactions WHERE id = $1 AND instance_id = $2', [req.params.id, req.instanceId])
+    if (!rows.length) return res.status(404).json({ error: 'Не найдено' })
+    const rKey = rows[0].receipt_key
+    let rowCount = 0
+    if (rKey && rKey.startsWith('spend-goal-')) {
+      const resDel = await pool.query('DELETE FROM transactions WHERE receipt_key = $1 AND instance_id = $2', [rKey, req.instanceId])
+      rowCount = resDel.rowCount
+    } else {
+      const resDel = await pool.query('DELETE FROM transactions WHERE id = $1 AND instance_id = $2', [req.params.id, req.instanceId])
+      rowCount = resDel.rowCount
+    }
+    if (!rowCount) return res.status(404).json({ error: 'Не найдено' })
     res.json({ ok: true })
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -375,7 +593,7 @@ app.post('/api/instances/:instanceId/shopping', authMiddleware, instanceMiddlewa
   try {
     const { name } = req.body
     if (!name || !name.trim()) {
-      return res.status(400).json({ error: 'Name is required' })
+      return res.status(400).json({ error: 'Требуется название' })
     }
     const { rows } = await pool.query(
       'INSERT INTO shopping_items (name, instance_id, created_by) VALUES ($1, $2, $3) RETURNING id, name, bought, created_at',
@@ -402,13 +620,13 @@ app.put('/api/instances/:instanceId/shopping/:id', authMiddleware, instanceMiddl
       params.push(bought)
     }
     sets.push(`updated_at = NOW()`)
-    if (!sets.length) return res.status(400).json({ error: 'Nothing to update' })
+    if (!sets.length) return res.status(400).json({ error: 'Нечего обновлять' })
     params.push(req.params.id, req.instanceId)
     const { rows } = await pool.query(
       `UPDATE shopping_items SET ${sets.join(', ')} WHERE id = $${idx++} AND instance_id = $${idx++} RETURNING id, name, bought, updated_at`,
       params
     )
-    if (!rows.length) return res.status(404).json({ error: 'Not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Не найдено' })
     res.json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -421,7 +639,7 @@ app.delete('/api/instances/:instanceId/shopping/:id', authMiddleware, instanceMi
       'DELETE FROM shopping_items WHERE id = $1 AND instance_id = $2',
       [req.params.id, req.instanceId]
     )
-    if (!rowCount) return res.status(404).json({ error: 'Not found' })
+    if (!rowCount) return res.status(404).json({ error: 'Не найдено' })
     res.json({ ok: true })
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -440,51 +658,208 @@ app.get('/api/instances/:instanceId/savings', authMiddleware, instanceMiddleware
     if (to) { conditions_t.push(`t.date <= $${i++}`); params_t.push(to) }
     const where_t = `WHERE ${conditions_t.join(' AND ')}`
 
-    const { rows: goals } = await pool.query(
-      `SELECT sg.*,
-              COALESCE((SELECT SUM(t.amount) FROM transactions t
-                        WHERE t.instance_id = sg.instance_id AND t.goal_id = sg.id AND t.type = 'savings'), 0) as saved
-       FROM savings_goals sg
-       WHERE sg.instance_id = $1
-       ORDER BY sg.created_at DESC`,
+      const { rows: goals } = await pool.query(
+       `SELECT sg.*,
+               COALESCE((SELECT SUM(t.amount) FROM transactions t
+                         WHERE t.instance_id = sg.instance_id AND t.goal_id = sg.id AND t.type = 'savings' AND t.savings_type NOT IN ('withdrawal', 'adjustment')), 0) as saved
+        FROM savings_goals sg
+        WHERE sg.instance_id = $1
+        ORDER BY sg.created_at DESC`,
+       [req.instanceId]
+      )
+
+      const { rows: transactions } = await pool.query(
+       `SELECT t.*, c.name as category, sg.name as goal_name
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN savings_goals sg ON sg.id = t.goal_id
+        ${where_t}
+        ORDER BY t.date DESC, t.id DESC`,
+       params_t
+      )
+
+       const { rows: byMonth } = await pool.query(
+        `SELECT TO_CHAR(t.date, 'YYYY-MM') as month, SUM(t.amount) as total, COUNT(*) as count
+         FROM transactions t ${where_t} AND t.savings_type != 'adjustment' GROUP BY month ORDER BY month ASC`,
+        params_t
+       )
+
+      const { rows: freeSummary } = await pool.query(
+       `SELECT SUM(t.amount) as total FROM transactions t ${where_t} AND t.savings_type = 'free'`,
+       params_t
+      )
+
+      const { rows: totalSummary } = await pool.query(
+       `SELECT SUM(t.amount) as total FROM transactions t ${where_t} AND t.savings_type NOT IN ('withdrawal', 'adjustment')`,
+       params_t
+      )
+
+      const { rows: withdrawalSummary } = await pool.query(
+       `SELECT SUM(t.amount) as total FROM transactions t ${where_t} AND t.savings_type = 'withdrawal'`,
+       params_t
+      )
+
+      const { rows: adjustmentSummary } = await pool.query(
+       `SELECT SUM(t.amount) as total FROM transactions t ${where_t} AND t.savings_type = 'adjustment'`,
+       params_t
+      )
+
+      const { rows: withdrawals } = await pool.query(
+       `SELECT t.*, c.name as category, sg.name as goal_name
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN savings_goals sg ON sg.id = t.goal_id
+        ${where_t} AND t.savings_type = 'withdrawal'
+        ORDER BY t.date DESC, t.id DESC`,
+       params_t
+      )
+
+      const { rows: adjustments } = await pool.query(
+       `SELECT t.*, c.name as category, sg.name as goal_name
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        LEFT JOIN savings_goals sg ON sg.id = t.goal_id
+        ${where_t} AND t.savings_type = 'adjustment'
+        ORDER BY t.date DESC, t.id DESC`,
+       params_t
+      )
+
+      const freeTotal = parseFloat(freeSummary[0]?.total || 0)
+      const totalSaved = parseFloat(totalSummary[0]?.total || 0)
+      const withdrawalTotal = parseFloat(withdrawalSummary[0]?.total || 0)
+      const adjustmentTotal = parseFloat(adjustmentSummary[0]?.total || 0)
+
+      res.json({
+       goals: goals.map(g => ({ ...g, saved: parseFloat(g.saved), target_amount: parseFloat(g.target_amount), current_amount: parseFloat(g.saved) })),
+       transactions,
+       byMonth: byMonth.map(r => ({ month: r.month, total: parseFloat(r.total), count: parseInt(r.count) })),
+       freeTotal,
+       totalSaved,
+       withdrawalTotal,
+       withdrawals,
+       adjustmentTotal,
+       adjustments
+      })
+   } catch (err) {
+     res.status(500).json({ error: err.message })
+   }
+})
+
+// Withdraw from savings
+app.post('/api/instances/:instanceId/savings/withdraw', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { amount, goal_id, name, comment, date } = req.body
+    if (!amount || amount <= 0) return res.status(400).json({ error: 'Укажите сумму' })
+    if (!name) return res.status(400).json({ error: 'Укажите название' })
+
+    const withdrawAmount = parseFloat(amount)
+    const targetDate = date || null
+
+    if (goal_id) {
+      const { rows: goalRows } = await pool.query(
+        'SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2',
+        [goal_id, req.instanceId]
+      )
+      if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
+
+      const { rows: savedRows } = await pool.query(
+        "SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings' AND savings_type != 'withdrawal'",
+        [req.instanceId, goal_id]
+      )
+      const savedTotal = parseFloat(savedRows[0].total)
+      if (withdrawAmount > savedTotal) {
+        return res.status(400).json({ error: 'Сумма изъятия превышает доступные накопления по цели' })
+      }
+
+      const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+      const { rows } = await pool.query(
+        `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
+         VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, 'withdrawal')`,
+        [newId, name, targetDate, withdrawAmount, catId, comment || '', req.instanceId, goal_id]
+      )
+      return res.status(201).json(rows[0])
+    }
+
+    // Free savings withdrawal
+    const { rows: freeRows } = await pool.query(
+      `SELECT SUM(t.amount) as total FROM transactions t
+       WHERE t.instance_id = $1 AND t.type = 'savings' AND t.savings_type = 'free'`,
       [req.instanceId]
     )
+    const freeTotal = parseFloat(freeRows[0]?.total || 0)
+    if (withdrawAmount > freeTotal) {
+      return res.status(400).json({ error: 'Сумма изъятия превышает свободные накопления' })
+    }
 
-    const { rows: transactions } = await pool.query(
-      `SELECT t.*, sg.name as goal_name
-       FROM transactions t
-       LEFT JOIN savings_goals sg ON sg.id = t.goal_id
-       ${where_t}
-       ORDER BY t.date DESC, t.id DESC`,
-      params_t
+    const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+    const catId = await resolveCategoryId(pool, req.instanceId, 'Свободные накопления', 'savings')
+    const { rows } = await pool.query(
+      `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
+       VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, $9)`,
+      [newId, name, targetDate, withdrawAmount, catId, comment || '', req.instanceId, null, 'withdrawal']
     )
+    res.status(201).json(rows[0])
+   } catch (err) {
+     res.status(500).json({ error: err.message })
+   }
+})
 
-    const { rows: byMonth } = await pool.query(
-      `SELECT TO_CHAR(t.date, 'YYYY-MM') as month, SUM(t.amount) as total, COUNT(*) as count
-       FROM transactions t ${where_t} GROUP BY month ORDER BY month ASC`,
-      params_t
+// Adjust savings (make a minus/reduce)
+app.post('/api/instances/:instanceId/savings/adjust', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { amount, goal_id, name, comment, date } = req.body
+    if (!amount || amount <= 0) return res.status(400).json({ error: 'Укажите сумму' })
+    if (!name) return res.status(400).json({ error: 'Укажите название' })
+
+    const adjustAmount = parseFloat(amount)
+    const targetDate = date || null
+
+    if (goal_id) {
+      const { rows: goalRows } = await pool.query(
+        'SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2',
+        [goal_id, req.instanceId]
+      )
+      if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
+
+      const { rows: savedRows } = await pool.query(
+        "SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings' AND savings_type NOT IN ('withdrawal', 'adjustment')",
+        [req.instanceId, goal_id]
+      )
+      const savedTotal = parseFloat(savedRows[0].total)
+      if (adjustAmount > savedTotal) {
+        return res.status(400).json({ error: 'Сумма корректировки превышает доступные накопления по цели' })
+      }
+
+      const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+      const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+      const { rows } = await pool.query(
+        `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
+         VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, 'adjustment')`,
+        [newId, name, targetDate, adjustAmount, catId, comment || '', req.instanceId, goal_id]
+      )
+      return res.status(201).json(rows[0])
+    }
+
+    // Free savings adjustment
+    const { rows: freeRows } = await pool.query(
+      `SELECT SUM(t.amount) as total FROM transactions t
+       WHERE t.instance_id = $1 AND t.type = 'savings' AND t.savings_type = 'free'`,
+      [req.instanceId]
     )
+    const freeTotal = parseFloat(freeRows[0]?.total || 0)
+    if (adjustAmount > freeTotal) {
+      return res.status(400).json({ error: 'Сумма корректировки превышает свободные накопления' })
+    }
 
-    const { rows: freeSummary } = await pool.query(
-      `SELECT SUM(t.amount) as total FROM transactions t ${where_t} AND t.savings_type = 'free'`,
-      params_t
+    const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+    const catId = await resolveCategoryId(pool, req.instanceId, 'Свободные накопления', 'savings')
+    const { rows } = await pool.query(
+      `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
+       VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, $9)`,
+      [newId, name, targetDate, adjustAmount, catId, comment || '', req.instanceId, null, 'adjustment']
     )
-
-    const { rows: totalSummary } = await pool.query(
-      `SELECT SUM(t.amount) as total FROM transactions t ${where_t}`,
-      params_t
-    )
-
-    const freeTotal = parseFloat(freeSummary[0]?.total || 0)
-    const totalSaved = parseFloat(totalSummary[0]?.total || 0)
-
-    res.json({
-      goals: goals.map(g => ({ ...g, saved: parseFloat(g.saved), target_amount: parseFloat(g.target_amount), current_amount: parseFloat(g.saved) })),
-      transactions,
-      byMonth: byMonth.map(r => ({ month: r.month, total: parseFloat(r.total), count: parseInt(r.count) })),
-      freeTotal,
-      totalSaved
-    })
+    res.status(201).json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -495,7 +870,7 @@ app.post('/api/instances/:instanceId/savings/assign-partial', authMiddleware, in
   try {
     const { assignments, goal_id } = req.body
     if (!assignments || !assignments.length || !goal_id) {
-      return res.status(400).json({ error: 'assignments and goal_id required' })
+      return res.status(400).json({ error: 'Требуется передать assignments и goal_id' })
     }
 
     for (const a of assignments) {
@@ -503,7 +878,7 @@ app.post('/api/instances/:instanceId/savings/assign-partial', authMiddleware, in
 
       // Get original transaction
       const { rows: orig } = await pool.query(
-        "SELECT * FROM transactions WHERE id = $1 AND instance_id = $2 AND type = 'savings' AND (savings_type = 'free' OR savings_type IS NULL)",
+        "SELECT * FROM transactions WHERE id = $1 AND instance_id = $2 AND type = 'savings' AND (savings_type = 'free' OR savings_type IS NULL) AND savings_type != 'adjustment'",
         [String(a.tx_id), req.instanceId]
       )
       if (!orig.length) continue
@@ -512,22 +887,24 @@ app.post('/api/instances/:instanceId/savings/assign-partial', authMiddleware, in
       const assignAmount = parseFloat(a.amount)
       const currentAmount = parseFloat(tx.amount)
       if (assignAmount > currentAmount) {
-        return res.status(400).json({ error: 'Assign amount exceeds transaction amount for tx ' + a.tx_id })
+        return res.status(400).json({ error: 'Сумма распределения превышает сумму транзакции для tx ' + a.tx_id })
       }
 
       if (assignAmount === currentAmount) {
         // Full amount — just update the original
+        const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
         await pool.query(
-          "UPDATE transactions SET goal_id = $1, savings_type = 'goal', category = 'Цели' WHERE id = $2",
-          [goal_id, String(a.tx_id)]
+          "UPDATE transactions SET goal_id = $1, savings_type = 'goal', category_id = $2 WHERE id = $3",
+          [goal_id, catId, String(a.tx_id)]
         )
       } else {
         // Partial — create new goal tx, reduce original
         const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+        const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
         await pool.query(
-          `INSERT INTO transactions (id, name, date, type, amount, category, comment, instance_id, goal_id, savings_type)
+          `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
            VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, 'goal')`,
-          [newId, tx.name + ' (часть)', tx.date, assignAmount, 'Цели', tx.comment || '', req.instanceId, goal_id]
+          [newId, tx.name + ' (часть)', tx.date, assignAmount, catId, tx.comment || '', req.instanceId, goal_id]
         )
         await pool.query(
           'UPDATE transactions SET amount = amount - $1 WHERE id = $2',
@@ -542,15 +919,82 @@ app.post('/api/instances/:instanceId/savings/assign-partial', authMiddleware, in
   }
 })
 
+// Assign a single amount from the free savings pool to a goal
+app.post('/api/instances/:instanceId/savings/assign', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { amount, goal_id } = req.body
+    if (!amount || amount <= 0) return res.status(400).json({ error: 'Укажите сумму' })
+    if (!goal_id) return res.status(400).json({ error: 'Укажите цель' })
+
+    const { rows: goalRows } = await pool.query(
+      'SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2',
+      [goal_id, req.instanceId]
+    )
+    if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
+
+    const assignAmount = parseFloat(amount)
+
+    const { rows: freeRows } = await pool.query(
+      `SELECT SUM(t.amount) as total FROM transactions t
+       WHERE t.instance_id = $1 AND t.type = 'savings' AND (t.savings_type = 'free' OR t.savings_type IS NULL)`,
+      [req.instanceId]
+    )
+    const freeTotal = parseFloat(freeRows[0]?.total || 0)
+    if (assignAmount > freeTotal) {
+      return res.status(400).json({ error: 'Сумма превышает свободные накопления' })
+    }
+
+    const { rows: freeTx } = await pool.query(
+      `SELECT * FROM transactions t
+       WHERE t.instance_id = $1 AND t.type = 'savings' AND (t.savings_type = 'free' OR t.savings_type IS NULL)
+       ORDER BY t.date ASC, t.id ASC`,
+      [req.instanceId]
+    )
+
+    let remaining = assignAmount
+    for (const tx of freeTx) {
+      if (remaining <= 0) break
+      const currentAmount = parseFloat(tx.amount)
+      if (currentAmount <= 0) continue
+
+      if (remaining >= currentAmount) {
+        const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+        await pool.query(
+          "UPDATE transactions SET goal_id = $1, savings_type = 'goal', category_id = $2 WHERE id = $3",
+          [goal_id, catId, tx.id]
+        )
+        remaining = +(remaining - currentAmount).toFixed(2)
+      } else {
+        const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+        const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+        await pool.query(
+          `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type)
+           VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, 'goal')`,
+          [newId, tx.name + ' (часть)', tx.date, remaining, catId, tx.comment || '', req.instanceId, goal_id]
+        )
+        await pool.query(
+          'UPDATE transactions SET amount = amount - $1 WHERE id = $2',
+          [remaining, tx.id]
+        )
+        remaining = 0
+      }
+    }
+
+    res.json({ ok: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // Transfer savings between goals or to free
 app.post('/api/instances/:instanceId/savings/transfer', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
     const { from_goal_id, to_goal_id, to: toTarget, amount } = req.body
     if (!from_goal_id || !amount || amount <= 0) {
-      return res.status(400).json({ error: 'from_goal_id and amount required' })
+      return res.status(400).json({ error: 'Требуется передать from_goal_id и amount' })
     }
     if (toTarget !== 'free' && !to_goal_id) {
-      return res.status(400).json({ error: 'destination required' })
+      return res.status(400).json({ error: 'Требуется указать место назначения' })
     }
 
     // Get source goal
@@ -558,24 +1002,24 @@ app.post('/api/instances/:instanceId/savings/transfer', authMiddleware, instance
       'SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2',
       [from_goal_id, req.instanceId]
     )
-    if (!goalRows.length) return res.status(404).json({ error: 'Goal not found' })
+    if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
     const goal = goalRows[0]
 
-    // Calculate current saved amount
-    const { rows: savedRows } = await pool.query(
-      "SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings'",
-      [req.instanceId, from_goal_id]
-    )
-    const savedTotal = parseFloat(savedRows[0].total)
-    if (amount > savedTotal) {
-      return res.status(400).json({ error: 'Amount exceeds saved total' })
-    }
+     // Calculate current saved amount (excluding withdrawals and adjustments)
+     const { rows: savedRows } = await pool.query(
+       "SELECT COALESCE(SUM(amount), 0) as total FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings' AND savings_type NOT IN ('withdrawal', 'adjustment')",
+       [req.instanceId, from_goal_id]
+     )
+     const savedTotal = parseFloat(savedRows[0].total)
+     if (amount > savedTotal) {
+       return res.status(400).json({ error: 'Сумма превышает накопленный итог' })
+     }
 
-    // Get transactions for this goal (most recent first to partially move)
-    const { rows: txRows } = await pool.query(
-      "SELECT * FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings' ORDER BY date DESC, id DESC",
-      [req.instanceId, from_goal_id]
-    )
+     // Get transactions for this goal (most recent first to partially move), exclude withdrawals and adjustments
+     const { rows: txRows } = await pool.query(
+       "SELECT * FROM transactions WHERE instance_id = $1 AND goal_id = $2 AND type = 'savings' AND savings_type NOT IN ('withdrawal', 'adjustment') ORDER BY date DESC, id DESC",
+       [req.instanceId, from_goal_id]
+     )
 
     let remaining = parseFloat(amount)
     for (const tx of txRows) {
@@ -583,21 +1027,25 @@ app.post('/api/instances/:instanceId/savings/transfer', authMiddleware, instance
       const txAmount = parseFloat(tx.amount)
       const moveAmount = Math.min(txAmount, remaining)
 
-      if (moveAmount === txAmount) {
+       if (moveAmount === txAmount) {
         // Full transaction — just update goal_id
         if (toTarget === 'free') {
-          await pool.query("UPDATE transactions SET goal_id = NULL, savings_type = 'free' WHERE id = $1", [tx.id])
+          const catId = await resolveCategoryId(pool, req.instanceId, 'Свободные накопления', 'savings')
+          await pool.query("UPDATE transactions SET goal_id = NULL, savings_type = 'free', category_id = $1 WHERE id = $2", [catId, tx.id])
         } else {
-          await pool.query("UPDATE transactions SET goal_id = $1, savings_type = 'goal' WHERE id = $2", [to_goal_id, tx.id])
+          const catId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+          await pool.query("UPDATE transactions SET goal_id = $1, savings_type = 'goal', category_id = $2 WHERE id = $3", [to_goal_id, catId, tx.id])
         }
       } else {
         // Partial — create new tx, reduce original
         const newId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
         const newSavingsType = toTarget === 'free' ? 'free' : 'goal'
         const newGoalId = toTarget === 'free' ? null : to_goal_id
+        const newCategoryName = toTarget === 'free' ? 'Свободные накопления' : 'Цели'
+        const catId = await resolveCategoryId(pool, req.instanceId, newCategoryName, 'savings')
         await pool.query(
-          "INSERT INTO transactions (id, name, date, type, amount, category, comment, instance_id, goal_id, savings_type) VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, $9)",
-          [newId, tx.name + ' (перевод)', tx.date, moveAmount, tx.category, tx.comment || '', req.instanceId, newGoalId, newSavingsType]
+          "INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type) VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, $9)",
+          [newId, tx.name + ' (перевод)', tx.date, moveAmount, catId, tx.comment || '', req.instanceId, newGoalId, newSavingsType]
         )
         await pool.query('UPDATE transactions SET amount = amount - $1 WHERE id = $2', [moveAmount, tx.id])
       }
@@ -610,10 +1058,55 @@ app.post('/api/instances/:instanceId/savings/transfer', authMiddleware, instance
   }
 })
 
+// Spend directly from goal (creates withdrawal + expense)
+app.post('/api/instances/:instanceId/savings/spend-from-goal', authMiddleware, instanceMiddleware, async (req, res) => {
+  try {
+    const { goal_id, amount, date, name, comment } = req.body
+    if (!goal_id || !amount || parseFloat(amount) <= 0) {
+      return res.status(400).json({ error: 'Неверные данные' })
+    }
+    const spendAmount = parseFloat(amount)
+    const txDate = date || new Date().toISOString()
+    
+    // Get goal info
+    const { rows: goalRows } = await pool.query('SELECT * FROM savings_goals WHERE id = $1 AND instance_id = $2', [goal_id, req.instanceId])
+    if (!goalRows.length) return res.status(404).json({ error: 'Цель не найдена' })
+    const goal = goalRows[0]
+    
+    const txName = name || goal.name
+    const txComment = comment || 'Потрачено из цели'
+
+    const rKey = 'spend-goal-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+
+    // 1. Withdraw from goal
+    const wId = 'sav-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+    const savCatId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'savings')
+    await pool.query(
+      `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, goal_id, savings_type, receipt_key)
+       VALUES ($1, $2, $3, 'savings', $4, $5, $6, $7, $8, 'withdrawal', $9)`,
+      [wId, 'Изъятие на покупку: ' + goal.name, txDate, spendAmount, savCatId, '', req.instanceId, goal_id, rKey]
+    )
+
+    // 2. Create expense
+    const eId = 'exp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+    const expCatId = await resolveCategoryId(pool, req.instanceId, 'Цели', 'expense')
+    await pool.query(
+      `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id, receipt_key)
+       VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7, $8)`,
+      [eId, txName, txDate, spendAmount, expCatId, txComment, req.instanceId, rKey]
+    )
+
+    res.json({ ok: true })
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+
 app.post('/api/instances/:instanceId/savings', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
     const { name, target_amount, target_date, comment } = req.body
-    if (!name || !target_amount) return res.status(400).json({ error: 'Name and target amount required' })
+    if (!name || !target_amount) return res.status(400).json({ error: 'Требуется название и целевая сумма' })
     const { rows } = await pool.query(
       `INSERT INTO savings_goals (name, target_amount, instance_id, target_date, comment)
        VALUES ($1, $2, $3, $4, $5) RETURNING *`,
@@ -633,7 +1126,7 @@ app.put('/api/instances/:instanceId/savings/:id', authMiddleware, instanceMiddle
        WHERE id=$6 AND instance_id=$7 RETURNING *`,
       [name, target_amount, target_date || null, comment || '', current_amount || 0, req.params.id, req.instanceId]
     )
-    if (!rows.length) return res.status(404).json({ error: 'Not found' })
+    if (!rows.length) return res.status(404).json({ error: 'Не найдено' })
     res.json(rows[0])
   } catch (err) {
     res.status(500).json({ error: err.message })
@@ -650,11 +1143,15 @@ app.delete('/api/instances/:instanceId/savings/:id', authMiddleware, instanceMid
     )
     if (!rowCount) {
       await client.query('ROLLBACK')
-      return res.status(404).json({ error: 'Not found' })
+      return res.status(404).json({ error: 'Не найдено' })
     }
     await client.query(
-      "UPDATE transactions SET goal_id = NULL, savings_type = 'free' WHERE instance_id = $1 AND goal_id = $2",
+      "UPDATE transactions SET goal_id = NULL, savings_type = 'free' WHERE instance_id = $1 AND goal_id = $2 AND savings_type = 'goal'",
       [req.instanceId, req.params.id]
+    )
+    await client.query(
+      'UPDATE transactions SET goal_id = NULL WHERE instance_id = $1 AND goal_id = $2 AND savings_type != $3',
+      [req.instanceId, req.params.id, 'goal']
     )
     await client.query('COMMIT')
     res.json({ ok: true })
@@ -699,13 +1196,13 @@ app.get('/api/instances/:instanceId/credits', authMiddleware, instanceMiddleware
 
 app.post('/api/instances/:instanceId/credits', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { name, lender, total_amount, interest_rate, monthly_payment, start_date, end_date, comment } = req.body
+    const { name, lender, total_amount, interest_rate, monthly_payment, payment_day, start_date, end_date, comment } = req.body
     if (!name || !total_amount) return res.status(400).json({ error: 'Name and total amount required' })
     const remaining = total_amount
     const { rows } = await pool.query(
-      `INSERT INTO credits (name, instance_id, lender, total_amount, interest_rate, monthly_payment, start_date, end_date, remaining_amount, comment)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [name, req.instanceId, lender || '', parseFloat(total_amount), parseFloat(interest_rate) || 0, parseFloat(monthly_payment) || 0, start_date || null, end_date || null, remaining, comment || '']
+      `INSERT INTO credits (name, instance_id, lender, total_amount, interest_rate, monthly_payment, payment_day, start_date, end_date, remaining_amount, comment)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+      [name, req.instanceId, lender || '', parseFloat(total_amount), parseFloat(interest_rate) || 0, parseFloat(monthly_payment) || 0, payment_day ? parseInt(payment_day) : null, start_date || null, end_date || null, remaining, comment || '']
     )
     res.status(201).json(rows[0])
   } catch (err) {
@@ -715,12 +1212,12 @@ app.post('/api/instances/:instanceId/credits', authMiddleware, instanceMiddlewar
 
 app.put('/api/instances/:instanceId/credits/:creditId', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { name, lender, total_amount, interest_rate, monthly_payment, start_date, end_date, comment } = req.body
+    const { name, lender, total_amount, interest_rate, monthly_payment, payment_day, start_date, end_date, comment } = req.body
     if (!name) return res.status(400).json({ error: 'Name required' })
     const { rows } = await pool.query(
-      `UPDATE credits SET name=$1, lender=$2, total_amount=$3, interest_rate=$4, monthly_payment=$5, start_date=$6, end_date=$7, comment=$8
-       WHERE id=$9 AND instance_id=$10 RETURNING *`,
-      [name, lender || '', parseFloat(total_amount) || 0, parseFloat(interest_rate) || 0, parseFloat(monthly_payment) || 0, start_date || null, end_date || null, comment || '', req.params.creditId, req.instanceId]
+      `UPDATE credits SET name=$1, lender=$2, total_amount=$3, interest_rate=$4, monthly_payment=$5, payment_day=$6, start_date=$7, end_date=$8, comment=$9
+       WHERE id=$10 AND instance_id=$11 RETURNING *`,
+      [name, lender || '', parseFloat(total_amount) || 0, parseFloat(interest_rate) || 0, parseFloat(monthly_payment) || 0, payment_day ? parseInt(payment_day) : null, start_date || null, end_date || null, comment || '', req.params.creditId, req.instanceId]
     )
     if (!rows.length) return res.status(404).json({ error: 'Credit not found' })
     res.json(rows[0])
@@ -895,10 +1392,11 @@ app.post('/api/instances/:instanceId/credits/:creditId/payments', authMiddleware
         const { rows: creditRows } = await client.query('SELECT name FROM credits WHERE id = $1', [req.params.creditId])
         const creditName = creditRows[0]?.name || 'Кредит'
         const txId = 'tx-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)
+        const catId = await resolveCategoryId(client, req.instanceId, 'кредиты', 'expense')
         await client.query(
-          `INSERT INTO transactions (id, name, date, type, amount, category, comment, instance_id)
-           VALUES ($1, $2, $3, 'expense', $4, 'кредиты', $5, $6)`,
-          [txId, 'Платёж по кредиту: ' + creditName, payment_date, parseFloat(amount), `Основной долг: ${principal.toFixed(2)}, Проценты: ${interest.toFixed(2)}`, req.instanceId]
+          `INSERT INTO transactions (id, name, date, type, amount, category_id, comment, instance_id)
+           VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7)`,
+          [txId, 'Платёж по кредиту: ' + creditName, payment_date, parseFloat(amount), catId, `Основной долг: ${principal.toFixed(2)}, Проценты: ${interest.toFixed(2)}`, req.instanceId]
         )
       }
 
@@ -935,23 +1433,187 @@ app.delete('/api/instances/:instanceId/credits/:creditId/payments/:paymentId', a
 
 // ==================== CATEGORIES (instance-scoped) ====================
 
+app.post('/api/instances/:instanceId/categories', authMiddleware, instanceMiddleware, instanceOwnerMiddleware, async (req, res) => {
+  try {
+    const name = String(req.body.name || '').trim()
+    const type = String(req.body.type || '').trim()
+    if (!name) return res.status(400).json({ error: 'Укажите название' })
+    if (SERVICE_CATEGORY_NAMES.has(name)) return res.status(400).json({ error: 'Служебная категория' })
+    if (!['expense', 'income', 'savings'].includes(type)) return res.status(400).json({ error: 'Неверный тип категории' })
+    const { rows: dup } = await pool.query(
+      'SELECT id FROM categories WHERE instance_id = $1 AND name = $2', [req.instanceId, name]
+    )
+    if (dup.length) return res.status(400).json({ error: 'Категория с таким названием уже существует' })
+    const { rows } = await pool.query(
+      'INSERT INTO categories (name, type, instance_id, is_default) VALUES ($1, $2, $3, FALSE) RETURNING *',
+      [name, type, req.instanceId]
+    )
+    res.status(201).json(rows[0])
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
 app.get('/api/instances/:instanceId/categories', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { from, to, category, type } = req.query
-    const conditions = ['instance_id = $1']
-    const params = [req.instanceId]
-    let i = 2
-    if (from) { conditions.push(`date >= $${i++}`); params.push(from) }
-    if (to) { conditions.push(`date <= $${i++}`); params.push(to) }
-    if (category) { conditions.push(`category = $${i++}`); params.push(category) }
-    if (type) { conditions.push(`type = $${i++}`); params.push(type) }
-    const where = `WHERE ${conditions.join(' AND ')}`
     const { rows } = await pool.query(
-      `SELECT category, type, COUNT(*) as count, SUM(amount) as total
-       FROM transactions ${where} GROUP BY category, type ORDER BY total DESC`,
-      params
+      `SELECT DISTINCT ON (c.name) c.id, c.name, c.type, c.is_default, c.instance_id IS NOT NULL AS is_instance,
+              (SELECT COUNT(*) FROM transactions t WHERE t.instance_id = $1 AND t.category_id = c.id) AS used
+       FROM categories c
+       WHERE (c.instance_id IS NULL OR c.instance_id = $1)
+         AND NOT EXISTS (
+           SELECT 1 FROM category_hidden h
+           WHERE h.instance_id = $1 AND h.category_id = c.id
+         )
+       ORDER BY c.name, (c.instance_id = $1) DESC NULLS LAST`,
+      [req.instanceId]
     )
     res.json(rows)
+  } catch (err) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.put('/api/instances/:instanceId/categories/:categoryId', authMiddleware, instanceMiddleware, instanceOwnerMiddleware, async (req, res) => {
+  try {
+    const { name } = req.body
+    const newName = String(name || '').trim()
+    if (!newName) return res.status(400).json({ error: 'Укажите название' })
+    if (SERVICE_CATEGORY_NAMES.has(newName)) return res.status(400).json({ error: 'Служебная категория, переименование запрещено' })
+
+    const { rows: catRows } = await pool.query('SELECT * FROM categories WHERE id = $1', [req.params.categoryId])
+    if (!catRows.length) return res.status(404).json({ error: 'Категория не найдена' })
+    const cat = catRows[0]
+    if (SERVICE_CATEGORY_NAMES.has(cat.name)) return res.status(400).json({ error: 'Служебная категория, переименование запрещено' })
+    if (cat.name === newName) return res.json(cat)
+
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      let targetId = cat.id
+      if (cat.instance_id !== req.instanceId) {
+        // Global template — materialize an instance copy with the new name and repoint this instance's txs
+        const cp = await client.query(
+          'SELECT id FROM categories WHERE instance_id = $1 AND name = $2', [req.instanceId, newName]
+        )
+        if (cp.rows.length) {
+          targetId = cp.rows[0].id
+          await client.query(
+            'UPDATE transactions SET category_id = $1 WHERE instance_id = $2 AND category_id = $3',
+            [targetId, req.instanceId, cat.id]
+          )
+        } else {
+          const ins = await client.query(
+            'INSERT INTO categories (name, type, instance_id, is_default) VALUES ($1, $2, $3, FALSE) RETURNING id',
+            [newName, cat.type, req.instanceId]
+          )
+          targetId = ins.rows[0].id
+          await client.query(
+            'UPDATE transactions SET category_id = $1 WHERE instance_id = $2 AND category_id = $3',
+            [targetId, req.instanceId, cat.id]
+          )
+        }
+        await client.query(
+          'INSERT INTO category_hidden (instance_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+          [req.instanceId, cat.id]
+        )
+      } else {
+        const dup = await client.query(
+          'SELECT id FROM categories WHERE instance_id = $1 AND name = $2 AND id != $3',
+          [req.instanceId, newName, cat.id]
+        )
+        if (dup.rows.length) {
+          await client.query('ROLLBACK')
+          return res.status(400).json({ error: 'Категория с таким названием уже существует' })
+        }
+        await client.query('UPDATE categories SET name = $1 WHERE id = $2', [newName, cat.id])
+        targetId = cat.id
+        const gl = await client.query(
+          'SELECT id FROM categories WHERE instance_id IS NULL AND name = $1', [cat.name]
+        )
+        if (gl.rows.length) {
+          await client.query(
+            'INSERT INTO category_hidden (instance_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+            [req.instanceId, gl.rows[0].id]
+          )
+        }
+      }
+      await client.query('COMMIT')
+      const { rows } = await pool.query('SELECT * FROM categories WHERE id = $1', [targetId])
+      res.json(rows[0])
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
+  } catch (err) {
+    if (err.code === '23505') return res.status(400).json({ error: 'Категория с таким названием уже существует' })
+    res.status(500).json({ error: err.message })
+  }
+})
+
+app.delete('/api/instances/:instanceId/categories/:categoryId', authMiddleware, instanceMiddleware, instanceOwnerMiddleware, async (req, res) => {
+  try {
+    const { replace_category_id, new_category_name } = req.body || {}
+    const { rows: catRows } = await pool.query('SELECT * FROM categories WHERE id = $1', [req.params.categoryId])
+    if (!catRows.length) return res.status(404).json({ error: 'Категория не найдена' })
+    const cat = catRows[0]
+    if (SERVICE_CATEGORY_NAMES.has(cat.name)) return res.status(400).json({ error: 'Служебная категория, удаление запрещено' })
+
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+
+      if (cat.instance_id !== req.instanceId) {
+        // Global template — hide it for this instance only
+        await client.query(
+          'INSERT INTO category_hidden (instance_id, category_id) VALUES ($1, $2) ON CONFLICT DO NOTHING',
+          [req.instanceId, cat.id]
+        )
+        await client.query('COMMIT')
+        return res.json({ ok: true, hidden: true })
+      }
+
+      const { rows: cnt } = await client.query(
+        'SELECT COUNT(*)::int AS n FROM transactions WHERE instance_id = $1 AND category_id = $2',
+        [req.instanceId, cat.id]
+      )
+      const used = cnt[0].n
+
+      if (used > 0) {
+        let replaceId = parseInt(replace_category_id, 10)
+        if (!replaceId && new_category_name) {
+          const resolved = await resolveCategoryId(client, req.instanceId, String(new_category_name).trim(), cat.type)
+          replaceId = resolved
+        }
+        if (!replaceId) {
+          await client.query('ROLLBACK')
+          return res.status(400).json({ error: 'Категория используется', used, message: 'Укажите категорию для переноса транзакций' })
+        }
+        if (replaceId === cat.id) {
+          await client.query('ROLLBACK')
+          return res.status(400).json({ error: 'Нельзя переносить на удаляемую категорию' })
+        }
+        await client.query(
+          'UPDATE transactions SET category_id = $1 WHERE instance_id = $2 AND category_id = $3',
+          [replaceId, req.instanceId, cat.id]
+        )
+      }
+
+      await client.query('DELETE FROM categories WHERE id = $1', [cat.id])
+      await client.query(
+        'DELETE FROM category_hidden WHERE instance_id = $1 AND category_id = (SELECT id FROM categories WHERE instance_id IS NULL AND name = $2)',
+        [req.instanceId, cat.name]
+      )
+      await client.query('COMMIT')
+      res.json({ ok: true, deleted: true })
+    } catch (err) {
+      await client.query('ROLLBACK')
+      throw err
+    } finally {
+      client.release()
+    }
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
@@ -961,17 +1623,18 @@ app.get('/api/instances/:instanceId/categories', authMiddleware, instanceMiddlew
 
 app.get('/api/instances/:instanceId/summary', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
-    const { from, to, category } = req.query
-    const conditions = ['instance_id = $1']
+    const { from, to, category_id } = req.query
+    const conditions = ['t.instance_id = $1']
     const params = [req.instanceId]
     let i = 2
-    if (from) { conditions.push(`date >= $${i++}`); params.push(from) }
-    if (to) { conditions.push(`date <= $${i++}`); params.push(to) }
-    if (category) { conditions.push(`category = $${i++}`); params.push(category) }
+    if (from) { conditions.push(`t.date >= $${i++}`); params.push(from) }
+    if (to) { conditions.push(`t.date <= $${i++}`); params.push(to) }
+    if (category_id) { conditions.push(`t.category_id = $${i++}`); params.push(category_id) }
     const where = `WHERE ${conditions.join(' AND ')}`
     const { rows } = await pool.query(
-      `SELECT TO_CHAR(date, 'YYYY-MM') as month, category, COUNT(*) as count, SUM(amount) as total
-       FROM transactions ${where} GROUP BY month, category ORDER BY month DESC, total DESC`,
+      `SELECT TO_CHAR(t.date, 'YYYY-MM') as month, c.name as category, COUNT(*) as count, SUM(t.amount) as total
+       FROM transactions t LEFT JOIN categories c ON c.id = t.category_id ${where}
+       GROUP BY month, c.name ORDER BY month DESC, total DESC`,
       params
     )
     res.json(rows)
@@ -1003,16 +1666,16 @@ const CATEGORY_KEYWORDS = [
 app.get('/api/instances/:instanceId/suggest-category', authMiddleware, instanceMiddleware, async (req, res) => {
   try {
     const { name } = req.query
-    if (!name) return res.json({ category: '', confidence: 0 })
+    if (!name) return res.json({ category_id: null, category: '', confidence: 0 })
     const words = String(name).trim().split(/\s+/).filter((w) => w.length >= 2)
-    if (!words.length) return res.json({ category: '', confidence: 0 })
-    const conditions = words.map((_, i) => `name ILIKE $${i + 2}`)
+    if (!words.length) return res.json({ category_id: null, category: '', confidence: 0 })
+    const conditions = words.map((_, i) => `t.name ILIKE $${i + 2}`)
     const params = [req.instanceId, ...words.map((w) => `%${w}%`)]
     const { rows } = await pool.query(
-      `SELECT category, COUNT(*) as cnt
-       FROM transactions
-       WHERE instance_id = $1 AND (${conditions.join(' OR ')}) AND category != ''
-       GROUP BY category ORDER BY cnt DESC LIMIT 3`,
+      `SELECT c.id as category_id, c.name as category, COUNT(*) as cnt
+       FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+       WHERE t.instance_id = $1 AND (${conditions.join(' OR ')}) AND t.category_id IS NOT NULL
+       GROUP BY c.id, c.name ORDER BY cnt DESC LIMIT 3`,
       params
     )
     if (!rows.length) {
@@ -1020,471 +1683,27 @@ app.get('/api/instances/:instanceId/suggest-category', authMiddleware, instanceM
       const lower = name.toLowerCase()
       for (const [pattern, cat] of CATEGORY_KEYWORDS) {
         if (pattern.test(lower)) {
-          return res.json({ category: cat, confidence: 60, alternatives: [] })
+          const { rows: catRows } = await pool.query('SELECT id FROM categories WHERE instance_id = $1 AND name = $2', [req.instanceId, cat])
+          const category_id = catRows.length > 0 ? catRows[0].id : null
+          return res.json({ category_id: category_id, category: cat, confidence: 60, alternatives: [] })
         }
       }
-      return res.json({ category: '', confidence: 0 })
+      return res.json({ category_id: null, category: '', confidence: 0 })
     }
     const total = rows.reduce((s, r) => s + parseInt(r.cnt), 0)
     const best = rows[0]
     const confidence = Math.min(Math.round((parseInt(best.cnt) / total) * 100), 100)
     res.json({
+      category_id: best.category_id,
       category: best.category,
       confidence: confidence,
-      alternatives: rows.slice(1).map(r => ({ category: r.category, confidence: Math.round((parseInt(r.cnt) / total) * 100) }))
+      alternatives: rows.slice(1).map(r => ({ category_id: r.category_id, category: r.category, confidence: Math.round((parseInt(r.cnt) / total) * 100) }))
     })
   } catch (err) {
     res.status(500).json({ error: err.message })
   }
 })
 
-// ==================== PROVERKACHEKA SESSIONS & PROXY ====================
-
-const pkcSessions = new Map()
-
-app.post('/api/pkc-proxy', async (req, res) => {
-  try {
-    const { fn, fd, fp, n, s, t } = req.body
-    const cookies = req.headers['x-pkc-cookies']
-    if (!cookies) return res.status(400).json({ error: 'No cookies provided' })
-    if (!fn || !fd || !fp) return res.status(400).json({ error: 'Missing fn, fd, fp' })
-
-    let tokenD = 1234
-    const base = fn + String(fd) + String(fp) + String(n || 1) + (s || '') + (t || '') + '1'
-    for (let d = 0; d < 10000; d++) {
-      const hash = String(base + d).split('').reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0)
-      const zeros = String(hash).split('0').length - 1
-      if (zeros > 4) { tokenD = d; break }
-    }
-
-    const body = new URLSearchParams()
-    body.append('fn', fn)
-    body.append('fd', String(fd))
-    body.append('fp', String(fp))
-    body.append('n', String(n || 1))
-    body.append('s', s || '')
-    body.append('t', t || '')
-    body.append('qr', '1')
-    body.append('token', '0.' + tokenD)
-    body.append('status', '')
-
-    const res2 = await fetch('https://proverkacheka.com/api/v1/check/get', {
-      method: 'POST',
-      headers: {
-        'Accept': 'application/json',
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Origin': 'https://proverkacheka.com',
-        'Referer': 'https://proverkacheka.com/',
-        'Cookie': cookies
-      },
-      body: body.toString(),
-      signal: AbortSignal.timeout(15000)
-    })
-
-    const data = await res2.json()
-    res.json(data)
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
-function getPkcSession(userId) {
-  const s = pkcSessions.get(userId)
-  if (s && s.expiresAt > Date.now()) return s
-  pkcSessions.delete(userId)
-  return null
-}
-
-function setPkcSession(userId, cookies) {
-  pkcSessions.set(userId, { cookies, expiresAt: Date.now() + 24 * 3600 * 1000 })
-}
-
-function buildCookieHeader(cookies) {
-  if (typeof cookies === 'string') {
-    return cookies.split(';').map(c => c.trim()).filter(c => c).map(c => {
-      const m = c.match(/^([^=]+)=(.+)/)
-      if (!m) return null
-      const k = m[1].trim()
-      const v = m[2].trim().replace(/[^\x00-\x7F]/g, '')
-      return `${k}=${v}`
-    }).filter(Boolean).join('; ')
-  }
-  return Object.entries(cookies).map(([k, v]) => `${k}=${String(v).replace(/[^\x00-\x7F]/g, '')}`).join('; ')
-}
-
-async function fetchReceiptFromPkc(fn, fd, fp, n, sum, datetime, cookies) {
-  const t = datetime || ''
-  const s = sum ? String(sum) : ''
-
-  let tokenD = 1234
-  const base = fn + String(fd) + String(fp) + String(n) + s + t + '1'
-  for (let d = 0; d < 10000; d++) {
-    const hash = String(base + d).split('').reduce((a, c) => ((a << 5) - a + c.charCodeAt(0)) | 0, 0)
-    const zeros = String(hash).split('0').length - 1
-    if (zeros > 4) { tokenD = d; break }
-  }
-
-  const body = new URLSearchParams()
-  body.append('fn', fn)
-  body.append('fd', String(fd))
-  body.append('fp', String(fp))
-  body.append('n', String(n || 1))
-  body.append('s', s)
-  body.append('t', t)
-  body.append('qr', '1')
-  body.append('token', '0.' + tokenD)
-  body.append('status', '')
-
-  const cookieHeader = cookies ? buildCookieHeader(cookies) : ''
-
-  const res = await fetch('https://proverkacheka.com/api/v1/check/get', {
-    method: 'POST',
-    headers: {
-      'Accept': 'application/json',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Origin': 'https://proverkacheka.com',
-      'Referer': 'https://proverkacheka.com/',
-      ...(cookieHeader ? { 'Cookie': cookieHeader } : {})
-    },
-    body: body.toString(),
-    signal: AbortSignal.timeout(15000)
-  })
-
-  if (!res.ok) return null
-  const data = await res.json()
-
-  if (data.code !== 1 || !data.data) return null
-
-  const json = data.data.json
-  if (!json) return null
-
-  const result = {
-    seller: json.user || '',
-    seller_inn: json.userInn || '',
-    items: []
-  }
-
-  if (json.items && Array.isArray(json.items)) {
-    for (const item of json.items) {
-      const name = item.name || ''
-      const price = parseFloat(item.price) / 100
-      const qty = parseFloat(item.quantity) || 1
-      const sumItem = parseFloat(item.sum) / 100
-      if (name) {
-        result.items.push({ name, price, quantity: qty, amount: sumItem || (price * qty) })
-      }
-    }
-  }
-
-  // Merge duplicate items by name (proverkacheka may return split lines for weighted items)
-  if (result.items.length > 0) {
-    const merged = {}
-    for (const item of result.items) {
-      if (merged[item.name]) {
-        merged[item.name].quantity = +(merged[item.name].quantity + item.quantity).toFixed(3)
-        merged[item.name].amount = +(merged[item.name].amount + item.amount).toFixed(2)
-      } else {
-        merged[item.name] = { ...item }
-      }
-    }
-    result.items = Object.values(merged)
-    for (const item of result.items) {
-      if (item.quantity > 0) {
-        item.price = +(item.amount / item.quantity).toFixed(2)
-      }
-    }
-  }
-
-  return result
-}
-
-// ==================== YANDEX OAUTH ====================
-
-app.get('/api/yandex/auth-url', authMiddleware, (req, res) => {
-  const state = crypto.randomUUID()
-  const userId = req.user.id
-  pkcSessions.set(userId + '_state', { state, expiresAt: Date.now() + 600000 })
-  const url = `https://oauth.yandex.ru/authorize?response_type=code&client_id=${process.env.YANDEX_OAUTH_ID}&state=${state}&redirect_uri=https://oauth.yandex.ru/verification_code`
-  res.json({ url, state })
-})
-
-app.post('/api/yandex/code', authMiddleware, async (req, res) => {
-  try {
-    const { code, state } = req.body
-    if (!code || !state) return res.status(400).json({ error: 'code and state required' })
-
-    const userId = req.user.id
-    const stored = pkcSessions.get(userId + '_state')
-    if (!stored || stored.expiresAt < Date.now() || stored.state !== state) {
-      return res.status(400).json({ error: 'Invalid or expired state' })
-    }
-    pkcSessions.delete(userId + '_state')
-
-    const tokenRes = await fetch('https://oauth.yandex.ru/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code,
-        client_id: process.env.YANDEX_OAUTH_ID,
-        client_secret: process.env.YANDEX_OAUTH_SECRET,
-        redirect_uri: 'https://oauth.yandex.ru/verification_code'
-      })
-    })
-
-    if (!tokenRes.ok) {
-      const errText = await tokenRes.text()
-      console.log('Yandex token error:', errText)
-      return res.status(400).json({ error: 'Failed to get Yandex token: ' + errText })
-    }
-
-    const tokenData = await tokenRes.json()
-    const accessToken = tokenData.access_token
-    if (!accessToken) return res.status(400).json({ error: 'No access token from Yandex' })
-
-    const passportCookies = {}
-    const passportRes = await fetch('https://passport.yandex.ru/auth', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Cookie': `OAuth=${accessToken}`
-      },
-      body: new URLSearchParams({ from: 'proverkacheka' }),
-      signal: AbortSignal.timeout(10000),
-      redirect: 'manual'
-    })
-
-    const setCookieHeaders = passportRes.headers.raw ? passportRes.headers.raw()['set-cookie'] : []
-    if (Array.isArray(setCookieHeaders)) {
-      for (const sc of setCookieHeaders) {
-        const match = sc.match(/^([^=]+)=([^;]+)/)
-        if (match) passportCookies[match[1].trim()] = match[2].trim()
-      }
-    }
-
-    if (Object.keys(passportCookies).length === 0) {
-      const body = await passportRes.text()
-      console.log('Passport status:', passportRes.status, 'body:', body.substring(0, 300))
-      return res.status(400).json({ error: 'No session cookies from Yandex passport' })
-    }
-
-    setPkcSession(userId, passportCookies)
-    console.log('PKC session saved for user', userId, 'cookies:', Object.keys(passportCookies))
-    res.json({ success: true })
-  } catch (err) {
-    console.log('Yandex code error:', err.message)
-    res.status(500).json({ error: err.message })
-  }
-})
-
-app.get('/api/yandex/session', authMiddleware, (req, res) => {
-  const session = getPkcSession(req.user.id)
-  res.json({ active: !!session })
-})
-
-// ==================== BROWSER-BASED PKC AUTH ====================
-
-app.get('/api/pkc-browser/status', authMiddleware, async (req, res) => {
-  try {
-    const loggedIn = await isLoggedIn()
-    const session = getPkcSession(req.user.id)
-    res.json({
-      browserLoggedIn: loggedIn,
-      sessionActive: !!session,
-      needsAuth: !loggedIn && !session
-    })
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
-app.post('/api/pkc-browser/init', authMiddleware, async (req, res) => {
-  try {
-    const userId = req.user.id
-    const session = getPkcSession(userId)
-    if (session) {
-      const cookieStr = buildCookieHeader(session.cookies)
-      const testData = await fetchReceiptFromPkc('test', 'test', 'test', 1, 0, '', cookieStr)
-      if (testData !== null || session) {
-        res.json({ success: true, message: 'Session already active' })
-        return
-      }
-    }
-
-    const state = crypto.randomUUID()
-    pkcSessions.set(userId + '_pkc_init', { state, expiresAt: Date.now() + 120000 })
-    const yandexUrl = `https://oauth.yandex.ru/authorize?response_type=code&client_id=${process.env.YANDEX_OAUTH_ID}&state=${state}&redirect_uri=https://oauth.yandex.ru/verification_code`
-
-    res.json({
-      success: true,
-      loginUrl: yandexUrl,
-      message: 'Откройте URL, войдите в Яндекс, и вы будете перенаправлены на proverkacheka.com'
-    })
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
-app.post('/api/pkc-browser/complete', authMiddleware, async (req, res) => {
-  try {
-    const userId = req.user.id
-    const { state } = req.body
-
-    const stored = pkcSessions.get(userId + '_pkc_init')
-    if (!stored || stored.expiresAt < Date.now() || stored.state !== state) {
-      return res.status(400).json({ error: 'Invalid or expired init session' })
-    }
-    pkcSessions.delete(userId + '_pkc_init')
-
-    const result = await doYandexLogin('https://oauth.yandex.ru/authorize?response_type=code&client_id=' + process.env.YANDEX_OAUTH_ID + '&redirect_uri=https://oauth.yandex.ru/verification_code')
-
-    if (result.success && result.cookies) {
-      const cookieObj = {}
-      result.cookies.split(';').forEach(pair => {
-        const m = pair.trim().match(/^([^=]+)=(.+)/)
-        if (m) cookieObj[m[1].trim()] = m[2].trim()
-      })
-      setPkcSession(userId, cookieObj)
-      res.json({ success: true, message: 'Авторизация успешна' })
-    } else {
-      res.status(400).json({ success: false, error: result.error || 'Login failed' })
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
-app.post('/api/pkc-browser/refresh', authMiddleware, async (req, res) => {
-  try {
-    const userId = req.user.id
-    const result = await refreshSessionIfNeeded(
-      userId,
-      getPkcSession,
-      setPkcSession
-    )
-    if (result.refreshed) {
-      res.json({ success: true, message: 'Сессия обновлена' })
-    } else {
-      res.json({ success: false, needsAuth: true, message: 'Требуется повторная авторизация' })
-    }
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
-
-// ==================== FETCH RECEIPT BY QR CODE (instance-scoped) ====================
-
-app.post('/api/instances/:instanceId/fetch-receipt', async (req, res) => {
-  try {
-    const { qr_string, cookies } = req.body
-    if (!qr_string || !qr_string.trim()) return res.status(400).json({ error: 'QR string required' })
-
-    const params = new URLSearchParams(qr_string.trim())
-    const t = params.get('t')
-    const s = params.get('s')
-    const fn = params.get('fn')
-    const i = params.get('i')
-    const fp = params.get('fp')
-    const n = params.get('n')
-
-    if (!fn || !i || !fp) {
-      return res.status(400).json({ error: 'Invalid QR code: missing required fields (fn, i, fp)' })
-    }
-
-    let receiptDate = new Date().toISOString().slice(0, 10)
-    if (t) {
-      const year = t.slice(0, 4)
-      const month = t.slice(4, 6)
-      const day = t.slice(6, 8)
-      if (year && month && day) {
-        receiptDate = `${year}-${month}-${day}`
-      }
-    }
-
-    let totalSum = 0
-    if (s) {
-      const parsed = parseFloat(s)
-      totalSum = parsed > 10000 ? parsed / 100 : parsed
-    }
-
-    const authHeader = req.headers.authorization
-    let userId = null
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const payload = verifyToken(authHeader.slice(7))
-        userId = payload.id
-      } catch {}
-    }
-
-    let session = userId ? getPkcSession(userId) : null
-    let cookiesHeader = cookies || (session ? session.cookies ? buildCookieHeader(session.cookies) : '' : '')
-
-    if (!cookiesHeader) {
-      return res.json({
-        auth_required: true,
-        _qr: qr_string,
-        message: 'Для проверки чеков необходима авторизация на proverkacheka.com. Откройте сайт, войдите через Яндекс, скопируйте куки и вставьте в форму.'
-      })
-    }
-
-    let pkcData = await fetchReceiptFromPkc(fn, i, fp, n, totalSum, t, cookiesHeader)
-
-    if (!pkcData && userId) {
-      const refreshed = await refreshSessionIfNeeded(userId, getPkcSession, setPkcSession)
-      if (refreshed.refreshed) {
-        const newSession = getPkcSession(userId)
-        cookiesHeader = buildCookieHeader(newSession.cookies)
-        pkcData = await fetchReceiptFromPkc(fn, i, fp, n, totalSum, t, cookiesHeader)
-      }
-    }
-
-    if (!pkcData) {
-      if (userId) pkcSessions.delete(userId)
-      return res.json({
-        auth_required: true,
-        _qr: qr_string,
-        message: 'Сессия истекла или невалидна. Пожалуйста, обновите куки.'
-      })
-    }
-
-    if (userId && cookies) {
-      const cookieObj = {}
-      cookies.split(';').forEach(pair => {
-        const m = pair.trim().match(/^([^=]+)=(.+)/)
-        if (m) cookieObj[m[1].trim()] = m[2].trim().replace(/[^\x20-\x7E]/g, '')
-      })
-      setPkcSession(userId, cookieObj)
-    }
-
-    let items = pkcData.items
-    if (!items.length && totalSum > 0) {
-      items.push({ name: 'Покупка по чеку', price: totalSum, quantity: 1, amount: totalSum })
-    }
-
-    const receiptKey = `${fn}_${i}_${fp}`
-    let isDuplicate = false
-    if (userId) {
-      const { rows } = await pool.query(
-        `SELECT COUNT(*) as cnt FROM transactions WHERE receipt_key = $1 AND instance_id = $2`,
-        [receiptKey, req.params.instanceId]
-      )
-      isDuplicate = parseInt(rows[0].cnt) > 0
-    }
-
-    res.json({
-      date: receiptDate,
-      total: totalSum,
-      seller: pkcData.seller,
-      seller_inn: pkcData.seller_inn,
-      items,
-      raw: { fn, i, fp, n, t, s },
-      receipt_key: receiptKey,
-      duplicate: isDuplicate
-    })
-  } catch (err) {
-    res.status(500).json({ error: err.message })
-  }
-})
 
 // ==================== PARSE RECEIPT (instance-scoped) ====================
 
@@ -1526,13 +1745,13 @@ ${text}`
 app.get('/api/categories', authMiddleware, async (req, res) => {
   try {
     const { type } = req.query
-    const conditions = []
+    const conditions = ['instance_id IS NULL']
     const params = []
     let i = 1
     if (type) { conditions.push(`type = $${i++}`); params.push(type) }
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const where = `WHERE ${conditions.join(' AND ')}`
     const { rows } = await pool.query(
-      `SELECT id, name, type FROM categories ${where} ORDER BY type, name`,
+      `SELECT id, name, type, is_default FROM categories ${where} ORDER BY type, name`,
       params
     )
     res.json(rows)
@@ -1545,8 +1764,12 @@ app.post('/api/categories', authMiddleware, async (req, res) => {
   try {
     const { name, type } = req.body
     if (!name || !type) return res.status(400).json({ error: 'Name and type required' })
+    if (SERVICE_CATEGORY_NAMES.has(String(name).trim())) return res.status(400).json({ error: 'Служебная категория' })
     const { rows } = await pool.query(
-      'INSERT INTO categories (name, type) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET type = $2 RETURNING *',
+      `INSERT INTO categories (name, type, instance_id, is_default)
+       VALUES ($1, $2, NULL, FALSE)
+       ON CONFLICT ((COALESCE(instance_id, 0)), name) DO UPDATE SET type = excluded.type
+       RETURNING *`,
       [name, type]
     )
     res.status(201).json(rows[0])
@@ -1557,6 +1780,9 @@ app.post('/api/categories', authMiddleware, async (req, res) => {
 
 app.delete('/api/categories/:id', authMiddleware, async (req, res) => {
   try {
+    const { rows } = await pool.query('SELECT name FROM categories WHERE id = $1', [req.params.id])
+    if (!rows.length) return res.status(404).json({ error: 'Category not found' })
+    if (SERVICE_CATEGORY_NAMES.has(rows[0].name)) return res.status(400).json({ error: 'Служебная категория' })
     const { rowCount } = await pool.query('DELETE FROM categories WHERE id = $1', [req.params.id])
     if (!rowCount) return res.status(404).json({ error: 'Category not found' })
     res.json({ ok: true })
@@ -1591,45 +1817,68 @@ app.get('/api/instances/:instanceId/dashboard', authMiddleware, instanceMiddlewa
       toDate = `${y + 1}-01-01`
     }
 
-    const conditions = ['instance_id = $1']
+    const conditions = ['t.instance_id = $1']
     const params = [req.instanceId]
     let i = 2
-    if (fromDate) { conditions.push(`date >= $${i++}`); params.push(fromDate) }
-    if (toDate) { conditions.push(`date < $${i++}`); params.push(toDate) }
+    if (fromDate) { conditions.push(`t.date >= $${i++}`); params.push(fromDate) }
+    if (toDate) { conditions.push(`t.date < $${i++}`); params.push(toDate) }
     const where = `WHERE ${conditions.join(' AND ')}`
 
     const { rows: totals } = await pool.query(
-      `SELECT type, SUM(amount) as total, COUNT(*) as count
-       FROM transactions ${where} GROUP BY type`,
+      `SELECT t.type, SUM(t.amount) as total, COUNT(*) as count
+       FROM transactions t ${where} GROUP BY t.type`,
       params
     )
 
     const { rows: byCategory } = await pool.query(
-      `SELECT type, category, SUM(amount) as total, COUNT(*) as count
-       FROM transactions ${where} AND category != '' GROUP BY type, category ORDER BY type, total DESC`,
+      `SELECT t.type, c.name as category, SUM(t.amount) as total, COUNT(*) as count
+       FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+       ${where} AND t.category_id IS NOT NULL GROUP BY t.type, c.id, c.name ORDER BY t.type, total DESC`,
       params
     )
 
     const { rows: byMonth } = await pool.query(
-      `SELECT TO_CHAR(date, 'YYYY-MM') as month, type, SUM(amount) as total, COUNT(*) as count
-       FROM transactions ${where} GROUP BY month, type ORDER BY month ASC`,
+      `SELECT TO_CHAR(t.date, 'YYYY-MM') as month, t.type, SUM(t.amount) as total, COUNT(*) as count
+       FROM transactions t ${where} GROUP BY month, t.type ORDER BY month ASC`,
+      params
+    )
+
+    const { rows: savingsByType } = await pool.query(
+      `SELECT t.savings_type, SUM(t.amount) as total, COUNT(*) as count
+       FROM transactions t ${where} AND t.type = 'savings' GROUP BY t.savings_type`,
       params
     )
 
     const { rows: recent } = await pool.query(
-      `SELECT * FROM transactions ${where} ORDER BY date DESC, id DESC LIMIT 10`,
+      `SELECT ${CATEGORY_SELECT} FROM transactions t ${CATEGORY_JOIN} ${where} ORDER BY t.date DESC, t.id DESC LIMIT 10`,
       params
     )
-
+    
     const expenseTotal = totals.find(t => t.type === 'expense')?.total || 0
     const incomeTotal = totals.find(t => t.type === 'income')?.total || 0
+    const savingsTotal = totals.find(t => t.type === 'savings')?.total || 0
+    const withdrawalsTotal = savingsByType.find(s => s.savings_type === 'withdrawal')?.total || 0
+    const savingsCount = totals.find(t => t.type === 'savings')?.count || 0
+    const savingsIn = savingsByType
+      .filter(s => s.savings_type !== 'withdrawal' && s.savings_type !== 'adjustment')
+      .reduce((sum, s) => sum + parseFloat(s.total || 0), 0)
+    const savingsInCount = savingsByType
+      .filter(s => s.savings_type !== 'withdrawal' && s.savings_type !== 'adjustment')
+      .reduce((sum, s) => sum + parseInt(s.count || 0), 0)
+    const creditsRow = byCategory.find(c => c.type === 'expense' && c.category === 'кредиты')
+    const creditsTotal = creditsRow ? parseFloat(creditsRow.total) : 0
+    const creditsCount = creditsRow ? parseInt(creditsRow.count) : 0
 
     res.json({
       period: { from: fromDate, to: toDate, period: period || 'month', year: y, month: month ? parseInt(month) : curMonth, quarter: quarter ? parseInt(quarter) : Math.ceil(curMonth / 3) },
       summary: {
         expense: { total: parseFloat(expenseTotal), count: parseInt(totals.find(t => t.type === 'expense')?.count || 0) },
         income: { total: parseFloat(incomeTotal), count: parseInt(totals.find(t => t.type === 'income')?.count || 0) },
-        balance: parseFloat(incomeTotal) - parseFloat(expenseTotal)
+        savings: { total: parseFloat(savingsTotal), count: parseInt(savingsCount) },
+        withdrawals: { total: parseFloat(withdrawalsTotal), count: parseInt(savingsByType.find(s => s.savings_type === 'withdrawal')?.count || 0) },
+        savingsIn: { total: parseFloat(savingsIn), count: parseInt(savingsInCount) },
+        credits: { total: parseFloat(creditsTotal), count: parseInt(creditsCount) },
+        balance: parseFloat(incomeTotal) - parseFloat(expenseTotal) - parseFloat(savingsTotal) + parseFloat(withdrawalsTotal)
       },
       byCategory,
       byMonth,
@@ -1786,3 +2035,4 @@ app.get('/api/health', async (req, res) => {
 app.listen(PORT, () => {
   console.log(`Finance API running on port ${PORT}`)
 })
+
